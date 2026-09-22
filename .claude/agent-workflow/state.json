@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "profile": {
+    "type": "other",
+    "stack": "tauri@2/svelte@5/ts/rust/npm/cargo",
+    "run": "npm run tauri dev",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "lint": "npm run check && cargo check --manifest-path src-tauri/Cargo.toml",
+    "baseUrl": "http://localhost:1420"
+  },
+  "steps": {
+    "context": "done",
+    "playwright": "skipped",
+    "criteria": "done",
+    "agents": "done",
+    "connect": "done"
+  },
+  "updated": "2026-09-22T20:42:40Z"
+}
