@@ -8,13 +8,16 @@
   let statusText = $state("Analyzing Audio...");
 
   onMount(async () => {
-    // Fake progress animation for UX since DSP process is synchronous/fast in Rust but we want to show it's working
     const interval = setInterval(() => {
-      progress += (100 - progress) * 0.1;
-      if (progress > 30) statusText = "Applying Phase Cancellation...";
-      if (progress > 60) statusText = "Extracting Instrumental...";
-      if (progress > 85) statusText = "Isolating Vocals (Mid Channel)...";
-    }, 200);
+      // Asymptote at 95% while waiting for the heavy Rust AI task to finish
+      if (progress < 95) {
+        progress += (95 - progress) * 0.02;
+      }
+      
+      if (progress > 30 && progress <= 50) statusText = "Applying AI Separation...";
+      if (progress > 50 && progress <= 80) statusText = "Isolating Vocals & Instrumentals...";
+      if (progress > 80) statusText = "Processing... (This takes a few minutes on CPU!)";
+    }, 500);
 
     try {
       // Call Rust backend to actually do the DSP phase cancellation and generate temp files

@@ -16,6 +16,15 @@ pub struct ProcessedState(pub Mutex<Option<ProcessedAudio>>);
 
 #[tauri::command]
 pub fn load_audio(path: String) -> Result<super::audio::AudioMetadata, String> {
+    // SECURITY: Validate that the input path actually has an audio extension.
+    // This prevents malicious frontend scripts from using the audio decoder to probe system files (LFI).
+    let path_buf = std::path::PathBuf::from(&path);
+    let valid_exts = ["mp3", "wav", "flac", "m4a", "ogg"];
+    let ext = path_buf.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if !valid_exts.contains(&ext.as_str()) {
+        return Err("Security Error: Input file must be a valid audio format.".to_string());
+    }
+
     // Just metadata loading for preview
     let (metadata, _samples) = load_audio_file(&path).map_err(|e| e.to_string())?;
     Ok(metadata)
@@ -26,56 +35,113 @@ pub async fn process_separation(
     path: String,
     state: State<'_, ProcessedState>,
 ) -> Result<(), String> {
-    let (metadata, samples) = load_audio_file(&path).map_err(|e| e.to_string())?;
+    // SECURITY: Validate input file extension
+    let path_buf = std::path::PathBuf::from(&path);
+    let valid_exts = ["mp3", "wav", "flac", "m4a", "ogg"];
+    let ext = path_buf.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if !valid_exts.contains(&ext.as_str()) {
+        return Err("Security Error: Input file must be a valid audio format.".to_string());
+    }
+
+    let (metadata, _) = load_audio_file(&path).map_err(|e| e.to_string())?;
     
-    // We only support stereo for Phase Cancellation
+    // We only support stereo to maintain invariants.
     if metadata.channels != 2 {
-        return Err("Phase cancellation requires a stereo (2-channel) audio file.".to_string());
+        return Err("Source separation requires a stereo (2-channel) audio file.".to_string());
     }
 
-    let mut instrumental = Vec::with_capacity(samples.len());
-    let mut vocals = Vec::with_capacity(samples.len());
+    // Create a unique temporary directory for stem-splitter-core
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let temp_dir = std::env::temp_dir().join(format!("uas_{}", timestamp));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Failed to create temp dir: {}", e))?;
 
-    // 1. Highpass filter for vocals (120Hz cutoff to remove bass/kick without cracking)
-    let fs = metadata.sample_rate as f32;
-    let dt = 1.0 / fs;
-    let rc_hp = 1.0 / (2.0 * std::f32::consts::PI * 120.0);
-    let alpha_hp = rc_hp / (rc_hp + dt);
-    let mut prev_x_l = 0.0;
-    let mut prev_y_l = 0.0;
-
-    // Process interleaved stereo samples: [L, R, L, R, ...]
-    for chunk in samples.chunks_exact(2) {
-        let left = chunk[0];
-        let right = chunk[1];
-
-        // Instrumental (Side channel - pure traditional phase cancellation)
-        let side = (left - right) / 2.0;
+    // Move heavy work to a background thread to prevent tokio starvation and UI freezing
+    let path_clone = path.clone();
+    let temp_dir_clone = temp_dir.clone();
+    let sample_rate = metadata.sample_rate;
+    
+    let (instrumental_samples, vocals_samples) = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<f32>, Vec<f32>), String> {
+        // Setup SplitOptions for stem-splitter-core
+        let mut opts = stem_splitter_core::SplitOptions::default();
+        opts.output_dir = temp_dir_clone.to_string_lossy().to_string();
         
-        // Vocals (Mid channel - zero distortion mono downmix)
-        let mono = (left + right) / 2.0;
+        // Run the AI separation
+        stem_splitter_core::split_file(&path_clone, opts).map_err(|e| format!("Separation failed: {}", e))?;
 
-        // Apply clean Highpass filter (Removes bass bleed without cracking)
-        let hp_center = alpha_hp * (prev_y_l + mono - prev_x_l);
-        prev_x_l = mono;
-        prev_y_l = hp_center;
+        // Helper to find the generated stems in the output directory
+        fn find_stem(dir: &std::path::Path, suffix: &str) -> Option<std::path::PathBuf> {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        if let Some(p) = find_stem(&entry.path(), suffix) {
+                            return Some(p);
+                        }
+                    } else if entry.file_name().to_string_lossy().ends_with(suffix) {
+                        return Some(entry.path());
+                    }
+                }
+            }
+            None
+        }
 
-        // Write back as dual-mono (Clean Vocal)
-        vocals.push(hp_center);
-        vocals.push(hp_center);
+        let vocals_path = find_stem(&temp_dir_clone, "_vocals.wav").ok_or_else(|| "Failed to find vocals.wav".to_string())?;
+        let drums_path = find_stem(&temp_dir_clone, "_drums.wav");
+        let bass_path = find_stem(&temp_dir_clone, "_bass.wav");
+        let other_path = find_stem(&temp_dir_clone, "_other.wav");
+
+        // Load the vocals
+        let (_, mut vocals_samples) = load_audio_file(&vocals_path).map_err(|e| e.to_string())?;
         
-        // Instrumental maintains width, perfectly canceling the center
-        instrumental.push(side);
-        instrumental.push(-side);
-    }
+        let mut instrumental_samples = Vec::new();
+        
+        // Load and sum drums, bass, and other to create the instrumental track
+        for stem_opt in [drums_path, bass_path, other_path] {
+            if let Some(stem_path) = stem_opt {
+                if let Ok((_, samples)) = load_audio_file(&stem_path) {
+                    if instrumental_samples.is_empty() {
+                        instrumental_samples = samples;
+                    } else {
+                        for (i, sample) in samples.iter().enumerate() {
+                            if i < instrumental_samples.len() {
+                                instrumental_samples[i] += sample;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if instrumental_samples.is_empty() {
+            return Err("Failed to generate instrumental stem".to_string());
+        }
+        
+        // --- POST-PROCESSING CLEANUP ---
+        // Apply a Bandpass filter to the vocals to remove sub-bass (kick drums/bass) and ultra-highs (cymbals)
+        // that often bleed into the AI vocal track.
+        crate::dsp::filter::apply_bandpass_filter(
+            &mut vocals_samples,
+            2, // Assuming stereo (checked at the start of the command)
+            sample_rate,
+            120.0,   // High-pass at 120Hz
+            11000.0, // Low-pass at 11kHz
+        );
+
+        // Apply a gentle noise gate to silence dead-air where instruments might hum faintly
+        crate::dsp::gate::apply_noise_gate(&mut vocals_samples, 0.002);
+        
+        Ok((instrumental_samples, vocals_samples))
+    }).await.map_err(|e| e.to_string())??;
+
+    // Clean up temporary files
+    let _ = std::fs::remove_dir_all(&temp_dir);
 
     // Lock and store
     let mut st = state.0.lock().unwrap();
     *st = Some(ProcessedAudio {
         sample_rate: metadata.sample_rate,
         channels: metadata.channels,
-        instrumental,
-        vocals,
+        instrumental: instrumental_samples,
+        vocals: vocals_samples,
     });
 
     Ok(())
@@ -110,18 +176,22 @@ pub async fn save_audio(
         return Err("Security Error: Save path must have a .wav extension.".to_string());
     }
 
-    // Create WAV file using Hound
+    // Create a 16-bit PCM WAV file instead of 32-bit float.
+    // This perfectly preserves CD-quality audio (which is lossless for most inputs like MP3)
+    // while cutting the exported file size exactly in half.
     let spec = hound::WavSpec {
         channels: processed.channels as u16,
         sample_rate: processed.sample_rate,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
     };
 
     let mut writer = hound::WavWriter::create(&save_path, spec).map_err(|e| e.to_string())?;
     
     for &sample in samples {
-        writer.write_sample(sample).map_err(|e| e.to_string())?;
+        // Convert the internal 32-bit float (-1.0 to 1.0) into a 16-bit integer
+        let sample_i16 = (sample * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        writer.write_sample(sample_i16).map_err(|e| e.to_string())?;
     }
     
     writer.finalize().map_err(|e| e.to_string())?;
